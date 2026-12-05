@@ -42,3 +42,8 @@ All in the game's Options → Mod Options → Where To Go:
 
 The files in `maps/` and `map_data.lua` were generated from Darktide's own game files (navigation
 mesh, level collision and mission routes). Darktide and its content belong to Fatshark.
+
+## Licence
+
+The mod's code is released under the [MIT licence](LICENSE). The licence does not cover
+Darktide's own content, including the game data the files above were generated from.
