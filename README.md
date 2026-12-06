@@ -7,6 +7,10 @@ ends. It switches on by itself in every mission: no commands, no chat messages.
 - **Checks the world live.** Every piece of line is tested against the physics world as you play. If something solid stands across the way, the trail stops there and comes back once the way opens. Doors and event gates count as the way through, so the trail carries on past them.
 - **Green when you're on track, red when you're not.** While you move along the trail it turns green. Head the opposite way and it turns red. Stand still and it shows its normal colour.
 - **Leads you back.** If you wander off the route, it guides you back to it.
+- **Takes your run's road.** Where a mission's route forks, the mod asks the game which road this run uses.
+- **Starts each objective's way where you'd really walk off.** The way to each objective begins at the route point you'd reach by walking, worked out on the navmesh offline. It's not the nearest point in a straight line, which can be through a wall or on another floor. The trail ends right where that way begins.
+- **Knows which part of the route you're on.** On stacked floors and in rooms beside the route, a baked map from the navmesh keeps the trail from starting on a part of the route you can't walk to. Where the route runs out to a dead end and back along the same corridor, the trail follows the way back once you turn round.
+- **No holes.** The trail carries on past lifts, drops and rides such as the moving platform on `core_research`. Short walkable joins between the game's route sections are walked, not skipped.
 
 ## Install
 
@@ -37,7 +41,7 @@ All in the game's Options → Mod Options → Where To Go:
 | `where_to_go/scripts/mods/where_to_go/route.lua` | Route maths: locating you on the route, the trail ahead, legs to objectives |
 | `where_to_go/scripts/mods/where_to_go/nav.lua` | Floor pathfinding (A* plus a pull-taut funnel) on navmesh triangles |
 | `where_to_go/scripts/mods/where_to_go/draw.lua`, `magic.lua` | Line drawing: the glowing line and the Magic trail |
-| `where_to_go/scripts/mods/where_to_go/maps/*.lua` | Each mission's baked journey: route, intro, extraction stretch and objective legs |
+| `where_to_go/scripts/mods/where_to_go/maps/*.lua` | Each mission's baked journey: route, intro, extraction stretch, objective legs, joins between route sections, and the section fix map |
 | `where_to_go/scripts/mods/where_to_go/map_data.lua` | Spawn points, mission ends and routes for every mission |
 
 The files in `maps/` and `map_data.lua` were generated from Darktide's own game files (navigation

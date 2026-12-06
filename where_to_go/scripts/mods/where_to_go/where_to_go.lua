@@ -43,6 +43,7 @@ local MAX_STRANDS = 9           -- keeps a 40 m line to about 600 lines per fram
 local MAGIC_LIFT = 0.02         -- magic trail: base height above the floor (layers add 1-4 cm)
 local BEACON_REACH = 2.5        -- the beacon stands where the trail ends, if that is this close to the target
 local BEACON_MAX = 3.2          -- beacon height, lowered under a ceiling
+local FIX_WINDOW = 25           -- metres of route searched around the walked-to point in a fix cell
 
 local COLOURS = {
 	gold = { 255, 196, 64 },
@@ -105,6 +106,8 @@ local function reset_mission()
 	S.nav, S.nav_state, S.nav_note, S.job, S.refined_share = nil, nil, nil, nil, nil
 	S.nav_next_poll, S.nav_deadline = 0, 0
 	S.target_leg, S.target_leg_key, S.player_leg, S.player_leg_state = nil, nil, nil, nil
+	S.target_leg_route = nil
+	S.fix, S.fix_cell = nil, 2
 	S.announced, S.announce_deadline = false, 0
 	S.test_until, S.test_points, S.test_line = nil, nil, nil
 	S.heading, S.motion = 0, nil
@@ -238,11 +241,24 @@ local function chosen_roads(b, main_path, live)
 	local by_id = {}
 	for i = 1, #b.segments do
 		local seg = b.segments[i]
-		local id, road = seg.road and string.match(seg.road, "^(.-):(%d+)$")
+		-- (two statements: "seg.road and string.match(...)" would keep only the first capture)
+		local id, road
+		if seg.road then
+			id, road = string.match(seg.road, "^(.-):(%d+)$")
+		end
 		if id then
 			local c = by_id[id] or { live = {} }
 			by_id[id] = c
-			if main_path and main_path.is_crossroad_segment_available then
+			-- The game picks each crossroad's road from the level seed, on every machine, and says
+			-- which. Its live route cannot tell us: the chosen road is stitched into the sections
+			-- around it, so no live section starts where the road does.
+			if main_path and main_path.crossroad_road_id and not c.api then
+				local ok, chosen = pcall(main_path.crossroad_road_id, main_path, id)
+				if ok and tonumber(chosen) == tonumber(road) then
+					c.api = seg.road
+				end
+			end
+			if main_path and main_path.is_crossroad_segment_available and not c.api then
 				local ok, avail = pcall(main_path.is_crossroad_segment_available, main_path, id, tonumber(road))
 				if ok and avail == true then
 					c.api = seg.road
@@ -260,13 +276,17 @@ local function chosen_roads(b, main_path, live)
 	-- with no word from the game at all (no live route), take each crossroad's first road rather
 	-- than none, so the trail stays continuous
 	local know = (live ~= nil) or (main_path ~= nil and main_path.is_crossroad_segment_available ~= nil)
-	local taken = {}
+	local taken, log = {}, {}
 	for id, c in pairs(by_id) do
 		local road = c.api or c.live[1] or (not know and (id .. ":1")) or nil
 		if road then
 			taken[road] = true
 		end
+		log[#log + 1] = string.format("%s=%s(%s)", id, road and string.match(road, ":(%d+)$") or "?",
+			c.api and "game" or c.live[1] and "live" or road and "default" or "unknown")
 	end
+	table.sort(log)
+	S.roads_note = #log > 0 and table.concat(log, " ") or nil
 	return taken
 end
 
@@ -274,6 +294,19 @@ end
 local function baked_journey(b, main_path, live)
 	local taken = chosen_roads(b, main_path, live)
 	local pts, skipped = {}, 0
+	-- Baked walks across the joins between route stretches (where one stretch ends a few metres
+	-- from the next one's start, and the floor connects them).
+	local function bridge(last, q)
+		local br = b.bridges
+		for k = 1, br and #br or 0 do
+			local e = br[k]
+			if e.a and e.b and e.n
+				and abs(e.a[1] - last[1]) < 0.05 and abs(e.a[2] - last[2]) < 0.05 and abs(e.a[3] - last[3]) < 0.05
+				and abs(e.b[1] - q[1]) < 0.05 and abs(e.b[2] - q[2]) < 0.05 and abs(e.b[3] - q[3]) < 0.05 then
+				return Route.unflatten4(e.n)
+			end
+		end
+	end
 	local function add(flat, force_gap)
 		local p = Route.unflatten4(flat)
 		for i = 1, #p do
@@ -283,8 +316,13 @@ local function baked_journey(b, main_path, live)
 				local last = pts[#pts]
 				local dx, dy, dz = q[1] - last[1], q[2] - last[2], q[3] - last[3]
 				local d = sqrt(dx * dx + dy * dy + dz * dz)
+				local walk = not force_gap and d > 1.0 and bridge(last, q)
 				if d < 0.05 then
 					keep = false
+				elseif walk then
+					for k = 2, #walk - 1 do
+						pts[#pts + 1] = walk[k]
+					end
 				elseif force_gap or d > 1.0 then
 					q.gap = true
 				end
@@ -310,7 +348,7 @@ local function baked_journey(b, main_path, live)
 	if b.outro then
 		add(b.outro.n)
 	end
-	return pts, skipped
+	return pts, skipped, taken
 end
 
 local function build_route(name)
@@ -323,15 +361,46 @@ local function build_route(name)
 	if BAKED[name] then
 		local b = mod:io_dofile("where_to_go/scripts/mods/where_to_go/maps/" .. name)
 		if type(b) == "table" and type(b.segments) == "table" then
-			local pts, skipped = baked_journey(b, main_path, live)
+			local pts, skipped, taken = baked_journey(b, main_path, live)
 			if #pts >= 2 then
 				S.baked = b
+				S.route = Route.build({ pts })
+				-- Objective legs start where you really leave the route for them (nearest by walking).
+				-- Keep those on this run's roads; the trail will end exactly where the leg starts.
+				-- Spots where the nearest route point in a straight line (through a wall or floor) is not
+				-- the one you can walk to: baked from the navmesh, each with the route point you can.
+				S.fix, S.fix_cell = {}, b.fix and b.fix.cell or 2
+				local placed = {}
+				local fx = b.fix and b.fix.n or {}
+				for i = 1, #fx - 5, 6 do
+					local rk = fx[i + 3] .. ":" .. fx[i + 4] .. ":" .. fx[i + 5]
+					local fd = placed[rk]
+					if fd == nil then
+						local d, _, _, _, h, v = Route.locate(S.route, fx[i + 3], fx[i + 4], fx[i + 5])
+						fd = (d and h <= 1.5 and v <= 1.5) and d or false
+						placed[rk] = fd
+					end
+					if fd then
+						local key = fx[i] .. ":" .. fx[i + 1]
+						local list = S.fix[key] or {}
+						S.fix[key] = list
+						list[#list + 1] = { fx[i + 2], fd }
+					end
+				end
 				S.baked_legs = {}
 				for i = 1, #(b.legs or {}) do
 					local lg = b.legs[i]
-					S.baked_legs[i] = { lg.target[1], lg.target[2], lg.target[3], pts = Route.unflatten4(lg.n) }
+					if not lg.road or taken[lg.road] then
+						local lpts = Route.unflatten4(lg.n)
+						local p0 = lpts[1]
+						-- the first time the route passes the leg's start (it can pass it again on the way back)
+						local d, cx, cy, cz, h, v = Route.locate_first(S.route, p0[1], p0[2], p0[3])
+						if d and h <= 2 and v <= 2 then
+							S.baked_legs[#S.baked_legs + 1] = { lg.target[1], lg.target[2], lg.target[3], pts = lpts,
+								d = d, cx = cx, cy = cy, cz = cz, walk = lg.walk or 0, path = Route.build({ lpts }, 1e9) }
+						end
+					end
 				end
-				S.route = Route.build({ pts })
 				S.source = "the game's navmesh (baked)"
 				if skipped > 0 then
 					S.source_note = string.format("%d alternate-road segments not taken this run", skipped)
@@ -543,8 +612,8 @@ local function log_ready()
 		return
 	end
 	if S.baked then
-		mod:info("%s", string.format("trail on in %s, baked from the game's navmesh (%s%% of the route on floor)",
-			tostring(S.mission), tostring(S.baked.on_floor or "?")))
+		mod:info("%s", string.format("trail on in %s, baked from the game's navmesh (%s%% of the route on floor)%s",
+			tostring(S.mission), tostring(S.baked.on_floor or "?"), S.roads_note and (", roads " .. S.roads_note) or ""))
 	elseif S.nav_state == "ready" then
 		mod:info("%s", string.format("trail on in %s, following the walkable floor (%.0f%% of the route)",
 			tostring(S.mission), (S.refined_share or 0) * 100))
@@ -810,15 +879,44 @@ local function skip_reached(list, px, py, pz)
 	return (#far > 0) and far or list
 end
 
+local baked_leg_for
+
+-- Where on the route a marker is reached from: the start of its baked leg (the route point nearest by
+-- walking), else nothing (Route.pick then uses the nearest route point).
+local function leg_place(c)
+	local lg = baked_leg_for(c)
+	if lg then
+		return lg.d, lg.cx, lg.cy, lg.cz, lg.walk
+	end
+end
+
+-- The route distance you can really walk to from here, if this is a spot where the nearest route
+-- point in a straight line is not it (nil elsewhere).
+local function fix_at(px, py, pz)
+	local list = S.fix and S.fix[floor(px / S.fix_cell) .. ":" .. floor(py / S.fix_cell)]
+	if not list then
+		return nil
+	end
+	local best, bz
+	for i = 1, #list do
+		local e = list[i]
+		local dz = abs(e[1] - pz)
+		if dz <= 2 and (not bz or dz < bz) then
+			best, bz = e[2], dz
+		end
+	end
+	return best
+end
+
 local function pick_target(px, py, pz)
 	S.target, S.target_kind = nil, nil
 	local r = S.route
 	if cfg.follow_objectives and collect_objectives(S.objectives) > 0 then
 		local candidates = px and skip_reached(S.objectives, px, py, pz) or S.objectives
-		local i, d, cx, cy, cz = Route.pick(r, S.player_d or 0, candidates)
+		local i, d, cx, cy, cz = Route.pick(r, S.player_d or 0, candidates, leg_place)
 		if i then
 			local o = candidates[i]
-			S.target = { o[1], o[2], o[3], d = d, cx = cx, cy = cy, cz = cz }
+			S.target = { o[1], o[2], o[3], d = d, cx = cx, cy = cy, cz = cz, leg = baked_leg_for(o) }
 			S.target_kind = "objective"
 			return
 		end
@@ -840,21 +938,35 @@ end
 -- Walkable legs: route -> target (fixed while the target is) and player -> route (re-planned
 -- only after you move a few metres, so the arrows do not swing around).
 -- Baked leg (traced offline on the game's navmesh) to an objective object at this position.
-local function baked_leg_for(t)
+baked_leg_for = function(t)
 	local legs = S.baked_legs
 	if not legs then
 		return nil
 	end
-	local best, best_d
+	-- the marker's own legs: those baked for the object nearest the marker (within 3 m; markers
+	-- often stand in clusters a metre apart, each with its own leg)
+	local near
 	for i = 1, #legs do
 		local lg = legs[i]
 		local dx, dy, dz = lg[1] - t[1], lg[2] - t[2], lg[3] - t[3]
-		local d = dx * dx + dy * dy + dz * dz
-		if d < 3 * 3 and (not best_d or d < best_d) then
-			best, best_d = lg, d
+		local d = sqrt(dx * dx + dy * dy + dz * dz)
+		if d < 3 and (not near or d < near) then
+			near = d
 		end
 	end
-	return best and best.pts
+	if not near then
+		return nil
+	end
+	-- several legs for one marker (one per road): this run's shortest walk
+	local best
+	for i = 1, #legs do
+		local lg = legs[i]
+		local dx, dy, dz = lg[1] - t[1], lg[2] - t[2], lg[3] - t[3]
+		if sqrt(dx * dx + dy * dy + dz * dz) <= near + 0.05 and (not best or (lg.walk or 0) < (best.walk or 0)) then
+			best = lg
+		end
+	end
+	return best
 end
 
 local function update_legs(px, py, pz)
@@ -863,13 +975,18 @@ local function update_legs(px, py, pz)
 		local key = string.format("%.1f:%.1f:%.1f:%.1f:%.1f:%.1f", t[1], t[2], t[3], t.cx, t.cy, t.cz)
 		if key ~= S.target_leg_key then
 			S.target_leg_key = key
-			S.target_leg = baked_leg_for(t)
+			local lg = t.leg or baked_leg_for(t)
+			S.target_leg = lg and lg.pts
+			S.target_leg_route = lg and lg.path
+			S.target_leg_soft = false
 			if not S.target_leg and S.nav then
 				S.target_leg = Nav.path(S.nav, t.cx, t.cy, t.cz, t[1], t[2], t[3], 4000, LEG_MARGIN, true)
+				S.target_leg_route = S.target_leg and Route.build({ S.target_leg }, 1e9) or nil
+				S.target_leg_soft = true
 			end
 		end
 	else
-		S.target_leg, S.target_leg_key = nil, nil
+		S.target_leg, S.target_leg_key, S.target_leg_route = nil, nil, nil
 	end
 	-- Off the route: the way back is walkable when the floor is known, otherwise a straight hint.
 	-- Either way it is locked until you move a few metres, so the arrows stay put.
@@ -1006,7 +1123,7 @@ local function draw_simple_line(world, samples)
 				-- a wall or prop is in the way: the line stops here
 				if a[10] then
 					straight_blocked = true
-				elseif wall_across(world, prev_x, prev_y, prev_z, a[1], a[2], z) then
+				elseif not a[12] and wall_across(world, prev_x, prev_y, prev_z, a[1], a[2], z) then
 					break
 				end
 				z = nil
@@ -1072,7 +1189,7 @@ local function trail_runs(world, samples)
 					-- a wall or prop is in the way: the line stops here
 					if a[10] then
 						straight_blocked = true
-					elseif wall_across(world, prev_x, prev_y, prev_z, a[1], a[2], z) then
+					elseif not a[12] and wall_across(world, prev_x, prev_y, prev_z, a[1], a[2], z) then
 						break
 					end
 					z = nil
@@ -1193,7 +1310,7 @@ local function visible_marks(world, marks, route_tol)
 			if dx * dx + dy * dy <= reach * reach and not seg_clear(world, prev[1], prev[2], prev[3], a[1], a[2], z) then
 				if a[10] then
 					straight_blocked = true
-				elseif wall_across(world, prev[1], prev[2], prev[3], a[1], a[2], z) then
+				elseif not a[12] and wall_across(world, prev[1], prev[2], prev[3], a[1], a[2], z) then
 					break
 				end
 				z = nil
@@ -1346,7 +1463,17 @@ local function draw_frame(world, unit)
 		player_leg = S.player_leg,
 		player_leg_hint = S.player_leg_hint,
 		target_leg = S.target_leg,
+		target_leg_route = S.target_leg_route,
+		target_leg_soft = S.target_leg_soft,
 	}
+	local fd = fix_at(px, py, pz)
+	if fd then
+		opts.d_lo, opts.d_hi = fd - FIX_WINDOW, fd + FIX_WINDOW
+	end
+	local m = S.motion
+	if m and m.vx * m.vx + m.vy * m.vy >= HEADING_MIN_SPEED * HEADING_MIN_SPEED then
+		opts.vx, opts.vy = m.vx, m.vy
+	end
 	local arrows, info = Route.plan(r, { px, py, pz }, S.player_d, t, t.d, t.cx, t.cy, t.cz, opts, phase, S.arrows)
 	S.arrows, S.info = arrows, info
 	if info.d then
@@ -1600,4 +1727,4 @@ mod:command("wtg_toggle", mod:localize("cmd_toggle"), function()
 end)
 
 -- For the offline test harness (tools/test_where_to_go.py); unused in game.
-mod.__test = { state = S, magic = Magic, cfg = cfg }
+mod.__test = { state = S, magic = Magic, cfg = cfg, baked_journey = baked_journey }

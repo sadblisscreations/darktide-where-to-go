@@ -8,7 +8,14 @@ local sqrt, abs, floor, min, max, huge = math.sqrt, math.abs, math.floor, math.m
 local VERT_TOL = 1.2   -- metres of height difference treated as "same floor"
 local VERT_W = 4.0     -- cost per metre of height mismatch beyond VERT_TOL
 local LIFT_RATIO = 1.5 -- an edge climbing faster than this (vertical / horizontal) is drawn as a lift
-local MAX_SKIP = 150   -- metres of lift, drop or jump the trail may continue past
+local MAX_SKIP = 250   -- metres of lift, drop, jump or ride the trail may continue past (longest: the
+                       -- 218 m moving-platform ride in core_research)
+local LEG_ON_H = 4.0   -- this close (across) to the way to an objective, you are already on it
+local LEG_ON_V = 2.5   -- ... and this close in height
+local FIX_ON_H = 2.0   -- this close (across) to the nearest route point, you are on the route
+local FIX_ON_V = 1.5   -- ... and this close in height
+local BACK_W = 2.0     -- continuity: a metre back along the route weighs this many metres forward
+local DIR_W = 1.0      -- metres added for a route piece running against the way you are walking
 
 -- polylines: array of arrays of { x, y, z [, gap = true] }. Consecutive polylines further apart
 -- than join_gap metres are joined by a "break" edge, and so is any point flagged gap (a drop,
@@ -62,43 +69,6 @@ function Route.unflatten(flat)
 	return pts
 end
 
--- Closest route point to (px, py, pz). Height mismatch is penalised so stacked floors
--- do not swap, and hint_d (the last known along-distance) keeps the answer stable.
--- Returns d, cx, cy, cz, horizontal_distance, vertical_distance.
-function Route.locate(r, px, py, pz, hint_d, cont_w)
-	if r.n < 2 then
-		return nil
-	end
-	cont_w = cont_w or 0
-	local best, bd, bx, by, bz, bh, bv = huge
-	local X, Y, Z, D = r.x, r.y, r.z, r.d
-	for k = 2, r.n do
-		local ax, ay, az = X[k - 1], Y[k - 1], Z[k - 1]
-		local ex, ey, ez = X[k] - ax, Y[k] - ay, Z[k] - az
-		local l2 = ex * ex + ey * ey
-		local t = 0
-		if l2 > 1e-6 then
-			t = ((px - ax) * ex + (py - ay) * ey) / l2
-		elseif abs(ez) > 1e-6 then
-			t = (pz - az) / ez
-		end
-		if t < 0 then t = 0 elseif t > 1 then t = 1 end
-		local cx, cy, cz = ax + ex * t, ay + ey * t, az + ez * t
-		local hx, hy = px - cx, py - cy
-		local h = sqrt(hx * hx + hy * hy)
-		local v = abs(pz - cz)
-		local d = D[k - 1] + (D[k] - D[k - 1]) * t
-		local cost = h + VERT_W * max(0, v - VERT_TOL)
-		if hint_d then
-			cost = cost + cont_w * abs(d - hint_d)
-		end
-		if cost < best then
-			best, bd, bx, by, bz, bh, bv = cost, d, cx, cy, cz, h, v
-		end
-	end
-	return bd, bx, by, bz, bh, bv
-end
-
 -- Edge index k such that d[k-1] <= dist <= d[k]
 local function edge_at(r, dist)
 	local lo, hi = 2, r.n
@@ -111,6 +81,79 @@ local function edge_at(r, dist)
 		end
 	end
 	return lo
+end
+
+-- Route edge k (from point k-1 to k) projected onto (px, py, pz): d, cx, cy, cz, h, v, then the edge's
+-- horizontal direction ex, ey and its squared horizontal length l2.
+local function project(r, k, px, py, pz)
+	local X, Y, Z, D = r.x, r.y, r.z, r.d
+	local ax, ay, az = X[k - 1], Y[k - 1], Z[k - 1]
+	local ex, ey, ez = X[k] - ax, Y[k] - ay, Z[k] - az
+	local l2 = ex * ex + ey * ey
+	local t = 0
+	if l2 > 1e-6 then
+		t = ((px - ax) * ex + (py - ay) * ey) / l2
+	elseif abs(ez) > 1e-6 then
+		t = (pz - az) / ez
+	end
+	if t < 0 then t = 0 elseif t > 1 then t = 1 end
+	local cx, cy, cz = ax + ex * t, ay + ey * t, az + ez * t
+	local hx, hy = px - cx, py - cy
+	return D[k - 1] + (D[k] - D[k - 1]) * t, cx, cy, cz, sqrt(hx * hx + hy * hy), abs(pz - cz), ex, ey, l2
+end
+
+-- Closest route point to (px, py, pz). Height mismatch is penalised so stacked floors
+-- do not swap, and hint_d (the last known along-distance) keeps the answer stable.
+-- lo, hi (optional): only look between these along-distances (where you can really walk to).
+-- vx, vy (optional): how you are walking. Where the route passes one spot twice (out to a dead end
+-- and back), the pass running your way wins once its along-distance is close enough.
+-- Returns d, cx, cy, cz, horizontal_distance, vertical_distance.
+function Route.locate(r, px, py, pz, hint_d, cont_w, lo, hi, vx, vy)
+	if r.n < 2 then
+		return nil
+	end
+	cont_w = cont_w or 0
+	local best, bd, bx, by, bz, bh, bv = huge
+	local k0, k1 = 2, r.n
+	if lo then
+		k0 = max(2, edge_at(r, max(0, lo)))
+		k1 = min(r.n, edge_at(r, min(r.length, hi)))
+	end
+	for k = k0, k1 do
+		local d, cx, cy, cz, h, v, ex, ey, l2 = project(r, k, px, py, pz)
+		local cost = h + VERT_W * max(0, v - VERT_TOL)
+		if vx and l2 > 1e-6 then
+			local c = (ex * vx + ey * vy) / sqrt(l2 * (vx * vx + vy * vy))
+			cost = cost + DIR_W * (1 - c) / 2
+		end
+		if hint_d then
+			-- going back costs more than going on: where the route runs out to a dead end and back
+			-- along the same corridor, the way back wins once you have reached the turn
+			cost = cost + cont_w * ((d >= hint_d) and (d - hint_d) or BACK_W * (hint_d - d))
+		end
+		if cost < best then
+			best, bd, bx, by, bz, bh, bv = cost, d, cx, cy, cz, h, v
+		end
+	end
+	return bd, bx, by, bz, bh, bv
+end
+
+-- Where the route first passes (px, py, pz): the earliest point no more than slack (default 1.5)
+-- metres further than the closest one. Where the route runs out to a dead end and back past an
+-- objective, you reach the objective on the way out.
+function Route.locate_first(r, px, py, pz, slack)
+	local d, cx, cy, cz, h, v = Route.locate(r, px, py, pz)
+	if not d then
+		return nil
+	end
+	local limit = h + VERT_W * max(0, v - VERT_TOL) + (slack or 1.5)
+	for k = 2, r.n do
+		local fd, fx, fy, fz, fh, fv = project(r, k, px, py, pz)
+		if fd < d and fh + VERT_W * max(0, fv - VERT_TOL) <= limit then
+			return fd, fx, fy, fz, fh, fv
+		end
+	end
+	return d, cx, cy, cz, h, v
 end
 
 -- Position and unit direction (towards increasing distance) at along-distance dist.
@@ -266,8 +309,10 @@ end
 
 -- Arrows along a walkable path (from the floor navigation). anchor_end = true keeps them fixed
 -- relative to the path's end and lets them grow from the start (player -> route leg); otherwise
--- they are fixed relative to the start (route -> objective leg).
-function Route.path_arrows(points, anchor_end, max_len, spacing, phase, out, hint)
+-- they are fixed relative to the start (route -> objective leg). soft = true: a path from Strikemap's
+-- simplified floor, which can clip a corner; a wall across it skips that piece (arrow[12]) instead
+-- of ending the whole trail there.
+function Route.path_arrows(points, anchor_end, max_len, spacing, phase, out, hint, soft)
 	out = out or {}
 	if not points or #points < 2 then
 		return out
@@ -289,25 +334,38 @@ function Route.path_arrows(points, anchor_end, max_len, spacing, phase, out, hin
 	else
 		Route.trail(mini, 0, mini.length, max_len, spacing, phase, out)
 	end
-	if hint then
+	if hint or soft then
 		for i = n0 + 1, #out do
-			out[i][7] = true
-			out[i][10] = true
+			if hint then
+				out[i][7] = true
+				out[i][10] = true
+			end
+			out[i][12] = soft or nil
 		end
 	end
 	return out
 end
 
 -- Pick the target the player should go to next: the candidate closest along the route.
--- candidates: array of { x, y, z }. Returns index, d, cx, cy, cz, off_route_distance.
-function Route.pick(r, player_d, candidates)
+-- candidates: array of { x, y, z }. place (optional): function(candidate) returning d, cx, cy, cz,
+-- off for a candidate whose way off the route is known (where its walkable leg starts, and how far
+-- that leg is); others are placed at their nearest route point.
+-- Returns index, d, cx, cy, cz, off_route_distance.
+function Route.pick(r, player_d, candidates, place)
 	local bi, bd, bx, by, bz, boff
 	local best = huge
 	for i = 1, #candidates do
 		local c = candidates[i]
-		local d, cx, cy, cz, h, v = Route.locate(r, c[1], c[2], c[3])
+		local d, cx, cy, cz, off
+		if place then
+			d, cx, cy, cz, off = place(c)
+		end
+		if not d then
+			local h, v
+			d, cx, cy, cz, h, v = Route.locate_first(r, c[1], c[2], c[3])
+			off = d and sqrt(h * h + v * v)
+		end
 		if d then
-			local off = sqrt(h * h + v * v)
 			local score = abs(d - player_d) + 0.5 * off
 			if score < best then
 				best, bi, bd, bx, by, bz, boff = score, i, d, cx, cy, cz, off
@@ -330,16 +388,43 @@ function Route.plan(r, p, player_d, target, target_d, target_cx, target_cy, targ
 	local info = {}
 	local max_len, spacing = opts.trail_length, opts.spacing
 	local cont = player_d and (opts.continuity or 0.04) or 0
-	local d, cx, cy, cz, h, v = Route.locate(r, p[1], p[2], p[3], player_d, cont)
+	local vx, vy = opts.vx, opts.vy
+	local d, cx, cy, cz, h, v = Route.locate(r, p[1], p[2], p[3], player_d, cont, nil, nil, vx, vy)
+	if opts.d_lo and d and (h > FIX_ON_H or v > FIX_ON_V) then
+		-- off the route at a spot where the nearest route point in a straight line (through a wall
+		-- or a floor) is not the one you can walk to: look only near the one you can. On the route
+		-- itself the straight-line pick is right (the route can pass one spot twice, e.g. on stairs).
+		local fd, fx, fy, fz, fh, fv = Route.locate(r, p[1], p[2], p[3], player_d, cont, opts.d_lo, opts.d_hi, vx, vy)
+		if fd then
+			d, cx, cy, cz, h, v = fd, fx, fy, fz, fh, fv
+			info.fixed = true
+		end
+	end
 	if not d then
 		return out, info
 	end
 	info.d, info.off_h, info.off_v, info.cx, info.cy, info.cz = d, h, v, cx, cy, cz
+	-- Already on the way from the route to the objective (its side room, its stairs): lead on along
+	-- that way, not back to the route first. opts.target_leg_route: that way as a route.
+	local lr = target and opts.target_leg_route
+	if lr and lr.n >= 2 then
+		local s, _, _, _, lh, lv = Route.locate(lr, p[1], p[2], p[3])
+		if s and lh <= LEG_ON_H and lv <= LEG_ON_V and lh < h and s > 1 then
+			info.on_leg, info.off_route = true, false
+			info.to_d, info.remaining = target_d or r.length, lr.length - s
+			local qx, qy, qz = target[1] - p[1], target[2] - p[2], target[3] - p[3]
+			info.arrived = qx * qx + qy * qy + qz * qz < 4 * 4
+			if not info.arrived then
+				Route.trail(lr, s, lr.length, max_len, spacing, phase, out)
+			end
+			return out, info
+		end
+	end
 	-- off the route: lead back to it first
 	info.off_route = h > 8 or v > 4
 	if info.off_route then
 		if opts.player_leg then
-			Route.path_arrows(opts.player_leg, true, max_len, spacing, phase, out, opts.player_leg_hint == true)
+			Route.path_arrows(opts.player_leg, true, max_len, spacing, phase, out, opts.player_leg_hint == true, true)
 		elseif opts.hints then
 			Route.leg_to(p[1], p[2], p[3], cx, cy, cz, max_len, spacing, phase, out)
 		end
@@ -358,7 +443,7 @@ function Route.plan(r, p, player_d, target, target_d, target_cx, target_cy, targ
 		if not arrived and ox * ox + oy * oy + oz * oz > 2.5 * 2.5 then
 			local left = max(max_len - walked, 15)
 			if opts.target_leg then
-				Route.path_arrows(opts.target_leg, false, left, spacing, phase, out, false)
+				Route.path_arrows(opts.target_leg, false, left, spacing, phase, out, false, opts.target_leg_soft)
 			elseif opts.hints then
 				Route.leg(target_cx, target_cy, target_cz, tx, ty, tz, left, spacing, phase, out)
 			end

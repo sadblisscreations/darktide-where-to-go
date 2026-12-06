@@ -489,7 +489,9 @@ Nav.length = plen
 -- Re-trace a polyline across the walkable floor, node pair by node pair. Pairs the floor does
 -- not connect (drops, ladders, lifts) stay straight and are flagged gap = true.
 -- Returns the new points and the share of the length that follows the floor.
-function Nav.refine(nav, pts, yield)
+-- max_expand (optional, offline bakes): when the quick 800-triangle search runs out before
+-- reaching the next node, search again this far; used if the floor reaches it at walking length.
+function Nav.refine(nav, pts, yield, max_expand)
 	local out = { { pts[1][1], pts[1][2], pts[1][3] } }
 	local on, total = 0, 0
 	for k = 2, #pts do
@@ -498,6 +500,12 @@ function Nav.refine(nav, pts, yield)
 		local straight = sqrt(dx * dx + dy * dy + dz * dz)
 		total = total + straight
 		local path, reached = Nav.path(nav, a[1], a[2], a[3], b[1], b[2], b[3], 800, 0.45, true)
+		if not reached and max_expand and max_expand > 800 then
+			local full, ok = Nav.path(nav, a[1], a[2], a[3], b[1], b[2], b[3], max_expand, 0.45, false)
+			if full and ok and plen(full) <= straight * 2.5 + 10 then
+				path, reached = full, true
+			end
+		end
 		if path and plen(path) <= straight * 2.5 + 10 then
 			for m = 2, #path do
 				out[#out + 1] = path[m]
