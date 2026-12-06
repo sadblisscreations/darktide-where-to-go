@@ -2,7 +2,9 @@
 -- shares through its compatibility API. Pure Lua: no engine calls, testable offline.
 --
 -- Triangles come as a flat array, 7 numbers each: x1, y1, x2, y2, x3, y3, z (one floor height
--- per triangle). Neighbours share an edge (same two vertices) and differ by at most LINK_DZ in
+-- per triangle). With ctx.links (offline bakes: the game navmesh's own floor connections, 6
+-- numbers each: i, j, ax, ay, bx, by) only those triangles are neighbours. Without it (Strikemap's
+-- floor in game) neighbours share an edge (same two vertices) and differ by at most LINK_DZ in
 -- height. Paths are A* over triangles, then pulled taut through the shared edges ("funnel"),
 -- kept a little away from walls and props.
 
@@ -21,6 +23,7 @@ function Nav.new(ctx)
 		n = ctx.tri_count or floor(#t / 7),
 		grid = ctx.grid_cell or 16,
 		index = ctx.spatial_index or {},
+		links = ctx.links,
 		cells = {},
 		adj = {},
 		cx = {},
@@ -49,6 +52,52 @@ function Nav.build(nav, yield)
 	local edges = {}
 	for i = 1, n do
 		adj[i] = {}
+	end
+	local L = nav.links
+	if L then
+		-- the navmesh's own connections; every other triangle edge is a wall or a ledge
+		local mine = {}
+		for k = 1, #L, 6 do
+			local i, j, ax, ay, bx, by = L[k], L[k + 1], L[k + 2], L[k + 3], L[k + 4], L[k + 5]
+			link(adj, i, j, ax, ay, bx, by)
+			local ka, kb = vkey(ax, ay), vkey(bx, by)
+			for _, o in ipairs({ i, j }) do
+				local e = mine[o]
+				if not e then
+					e = {}
+					mine[o] = e
+				end
+				e[#e + 1] = ka
+				e[#e + 1] = kb
+			end
+		end
+		local wall = {}
+		for i = 1, n do
+			local b = (i - 1) * 7
+			local x1, y1, x2, y2, x3, y3 = t[b + 1], t[b + 2], t[b + 3], t[b + 4], t[b + 5], t[b + 6]
+			cx[i], cy[i] = (x1 + x2 + x3) / 3, (y1 + y2 + y3) / 3
+			local k1, k2, k3 = vkey(x1, y1), vkey(x2, y2), vkey(x3, y3)
+			local e = mine[i] or {}
+			for _, pr in ipairs({ { k1, k2 }, { k2, k3 }, { k3, k1 } }) do
+				local ka, kb = pr[1], pr[2]
+				local linked = false
+				for q = 1, #e, 2 do
+					if (e[q] == ka and e[q + 1] == kb) or (e[q] == kb and e[q + 1] == ka) then
+						linked = true
+						break
+					end
+				end
+				if not linked then
+					wall[ka], wall[kb] = true, true
+				end
+			end
+			if yield and i % 2000 == 0 then
+				yield()
+			end
+		end
+		nav.wall = wall
+		nav.ready = true
+		return
 	end
 	for i = 1, n do
 		local b = (i - 1) * 7

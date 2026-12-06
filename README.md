@@ -10,6 +10,7 @@ ends. It switches on by itself in every mission: no commands, no chat messages.
 - **Takes your run's road.** Where a mission's route forks, the mod asks the game which road this run uses.
 - **Starts each objective's way where you'd really walk off.** The way to each objective begins at the route point you'd reach by walking, worked out on the navmesh offline. It's not the nearest point in a straight line, which can be through a wall or on another floor. The trail ends right where that way begins.
 - **Knows which part of the route you're on.** On stacked floors and in rooms beside the route, a baked map from the navmesh keeps the trail from starting on a part of the route you can't walk to. Where the route runs out to a dead end and back along the same corridor, the trail follows the way back once you turn round.
+- **Stairs, not ledges.** The trail only walks where the game's navmesh itself connects the floor (steps of at most 0.5 m). Where the game's route drops off a ledge but stairs or a ramp lead down close by, the trail takes the stairs. It only leads you off a ledge where there is no walkable way down, or where the way down goes through a door that may be shut.
 - **No holes.** The trail carries on past lifts, drops and rides such as the moving platform on `core_research`. Short walkable joins between the game's route sections are walked, not skipped.
 
 ## Install

@@ -295,7 +295,9 @@ local function baked_journey(b, main_path, live)
 	local taken = chosen_roads(b, main_path, live)
 	local pts, skipped = {}, 0
 	-- Baked walks across the joins between route stretches (where one stretch ends a few metres
-	-- from the next one's start, and the floor connects them).
+	-- from the next one's start, and the floor connects them). Where the join is a drop with stairs
+	-- close by, the walk takes the stairs: it may leave the first stretch early (cut: points dropped
+	-- from its end) and join the next one late (skip: points skipped at its start).
 	local function bridge(last, q)
 		local br = b.bridges
 		for k = 1, br and #br or 0 do
@@ -303,33 +305,35 @@ local function baked_journey(b, main_path, live)
 			if e.a and e.b and e.n
 				and abs(e.a[1] - last[1]) < 0.05 and abs(e.a[2] - last[2]) < 0.05 and abs(e.a[3] - last[3]) < 0.05
 				and abs(e.b[1] - q[1]) < 0.05 and abs(e.b[2] - q[2]) < 0.05 and abs(e.b[3] - q[3]) < 0.05 then
-				return Route.unflatten4(e.n)
+				return e
 			end
 		end
 	end
 	local function add(flat, force_gap)
 		local p = Route.unflatten4(flat)
-		for i = 1, #p do
-			local q = p[i]
-			local keep = true
-			if i == 1 and #pts > 0 then
-				local last = pts[#pts]
-				local dx, dy, dz = q[1] - last[1], q[2] - last[2], q[3] - last[3]
-				local d = sqrt(dx * dx + dy * dy + dz * dz)
-				local walk = not force_gap and d > 1.0 and bridge(last, q)
-				if d < 0.05 then
-					keep = false
-				elseif walk then
-					for k = 2, #walk - 1 do
-						pts[#pts + 1] = walk[k]
-					end
-				elseif force_gap or d > 1.0 then
-					q.gap = true
+		local i0 = 1
+		if #pts > 0 and #p > 0 then
+			local last, q = pts[#pts], p[1]
+			local dx, dy, dz = q[1] - last[1], q[2] - last[2], q[3] - last[3]
+			local d = sqrt(dx * dx + dy * dy + dz * dz)
+			local e = d > 1.0 and bridge(last, q)
+			if d < 0.05 then
+				i0 = 2
+			elseif e and (e.cut or 0) < #pts and (e.skip or 0) < #p then
+				for _ = 1, e.cut or 0 do
+					pts[#pts] = nil
 				end
+				local walk = Route.unflatten4(e.n)
+				for k = 2, #walk - 1 do
+					pts[#pts + 1] = walk[k]
+				end
+				i0 = (e.skip or 0) + 1
+			elseif force_gap or d > 1.0 then
+				q.gap = true
 			end
-			if keep then
-				pts[#pts + 1] = q
-			end
+		end
+		for i = i0, #p do
+			pts[#pts + 1] = p[i]
 		end
 	end
 	if b.intro then
