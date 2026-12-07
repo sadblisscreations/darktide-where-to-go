@@ -111,6 +111,7 @@ local function reset_mission()
 	S.announced, S.announce_deadline = false, 0
 	S.test_until, S.test_points, S.test_line = nil, nil, nil
 	S.heading, S.motion = 0, nil
+	S.live, S.walls_up, S.walls_next = nil, nil, 0
 end
 
 reset_mission()
@@ -290,8 +291,11 @@ local function chosen_roads(b, main_path, live)
 	return taken
 end
 
+-- Is a baked way round a wall needed now (is its wall really there)? Set once wall_across exists.
+local wall_up
+
 -- The whole baked journey as one list of points: spawn -> route (this run's roads) -> mission end.
-local function baked_journey(b, main_path, live)
+local function baked_journey(b, main_path, live, wall_up)
 	local taken = chosen_roads(b, main_path, live)
 	local pts, skipped = {}, 0
 	-- Baked walks across the joins between route stretches (where one stretch ends a few metres
@@ -352,7 +356,100 @@ local function baked_journey(b, main_path, live)
 	if b.outro then
 		add(b.outro.n)
 	end
-	return pts, skipped, taken
+	-- Ways round walls the game's route runs through (fences the AI climbs over, partitions the
+	-- navmesh passes): each replaces the route between two of its own points, and is taken only
+	-- while its wall is really there (wall_up tests it). up[k] is that test's answer.
+	local up = {}
+	local dt = b.detours
+	for k = 1, dt and #dt or 0 do
+		local e = dt[k]
+		up[k] = (wall_up and e.wall and wall_up(e)) and true or false
+		if up[k] and e.a and e.b and e.n then
+			local function at(p, q)
+				return abs(p[1] - q[1]) < 0.05 and abs(p[2] - q[2]) < 0.05 and abs(p[3] - q[3]) < 0.05
+			end
+			local ia, ib
+			for i = 1, #pts do
+				if at(pts[i], e.a) then
+					ia = i
+					break
+				end
+			end
+			for i = (ia or #pts) + 1, #pts do
+				if at(pts[i], e.b) then
+					ib = i
+					break
+				end
+			end
+			if ia and ib then
+				local walk = Route.unflatten4(e.n)
+				local new = {}
+				for i = 1, ia do
+					new[#new + 1] = pts[i]
+				end
+				for i = 2, #walk - 1 do
+					new[#new + 1] = walk[i]
+				end
+				for i = ib, #pts do
+					new[#new + 1] = pts[i]
+				end
+				pts = new
+			end
+		end
+	end
+	return pts, skipped, taken, up
+end
+
+-- The route from a baked map: this run's roads, and ways round the walls that are up now. Also
+-- what hangs on route distances: objective legs and the section fix map.
+local function use_baked(b, main_path, live)
+	local pts, skipped, taken, up = baked_journey(b, main_path, live, wall_up)
+	if #pts < 2 then
+		return false
+	end
+	S.baked, S.walls_up = b, up
+	S.route = Route.build({ pts })
+	-- Objective legs start where you really leave the route for them (nearest by walking).
+	-- Keep those on this run's roads; the trail will end exactly where the leg starts.
+	-- Spots where the nearest route point in a straight line (through a wall or floor) is not
+	-- the one you can walk to: baked from the navmesh, each with the route point you can.
+	S.fix, S.fix_cell = {}, b.fix and b.fix.cell or 2
+	local placed = {}
+	local fx = b.fix and b.fix.n or {}
+	for i = 1, #fx - 5, 6 do
+		local rk = fx[i + 3] .. ":" .. fx[i + 4] .. ":" .. fx[i + 5]
+		local fd = placed[rk]
+		if fd == nil then
+			local d, _, _, _, h, v = Route.locate(S.route, fx[i + 3], fx[i + 4], fx[i + 5])
+			fd = (d and h <= 1.5 and v <= 1.5) and d or false
+			placed[rk] = fd
+		end
+		if fd then
+			local key = fx[i] .. ":" .. fx[i + 1]
+			local list = S.fix[key] or {}
+			S.fix[key] = list
+			list[#list + 1] = { fx[i + 2], fd }
+		end
+	end
+	S.baked_legs = {}
+	for i = 1, #(b.legs or {}) do
+		local lg = b.legs[i]
+		if not lg.road or taken[lg.road] then
+			local lpts = Route.unflatten4(lg.n)
+			local p0 = lpts[1]
+			-- the first time the route passes the leg's start (it can pass it again on the way back)
+			local d, cx, cy, cz, h, v = Route.locate_first(S.route, p0[1], p0[2], p0[3])
+			if d and h <= 2 and v <= 2 then
+				S.baked_legs[#S.baked_legs + 1] = { lg.target[1], lg.target[2], lg.target[3], pts = lpts,
+					d = d, cx = cx, cy = cy, cz = cz, walk = lg.walk or 0, path = Route.build({ lpts }, 1e9) }
+			end
+		end
+	end
+	S.source = "the game's navmesh (baked)"
+	if skipped > 0 then
+		S.source_note = string.format("%d alternate-road segments not taken this run", skipped)
+	end
+	return true
 end
 
 local function build_route(name)
@@ -365,51 +462,8 @@ local function build_route(name)
 	if BAKED[name] then
 		local b = mod:io_dofile("where_to_go/scripts/mods/where_to_go/maps/" .. name)
 		if type(b) == "table" and type(b.segments) == "table" then
-			local pts, skipped, taken = baked_journey(b, main_path, live)
-			if #pts >= 2 then
-				S.baked = b
-				S.route = Route.build({ pts })
-				-- Objective legs start where you really leave the route for them (nearest by walking).
-				-- Keep those on this run's roads; the trail will end exactly where the leg starts.
-				-- Spots where the nearest route point in a straight line (through a wall or floor) is not
-				-- the one you can walk to: baked from the navmesh, each with the route point you can.
-				S.fix, S.fix_cell = {}, b.fix and b.fix.cell or 2
-				local placed = {}
-				local fx = b.fix and b.fix.n or {}
-				for i = 1, #fx - 5, 6 do
-					local rk = fx[i + 3] .. ":" .. fx[i + 4] .. ":" .. fx[i + 5]
-					local fd = placed[rk]
-					if fd == nil then
-						local d, _, _, _, h, v = Route.locate(S.route, fx[i + 3], fx[i + 4], fx[i + 5])
-						fd = (d and h <= 1.5 and v <= 1.5) and d or false
-						placed[rk] = fd
-					end
-					if fd then
-						local key = fx[i] .. ":" .. fx[i + 1]
-						local list = S.fix[key] or {}
-						S.fix[key] = list
-						list[#list + 1] = { fx[i + 2], fd }
-					end
-				end
-				S.baked_legs = {}
-				for i = 1, #(b.legs or {}) do
-					local lg = b.legs[i]
-					if not lg.road or taken[lg.road] then
-						local lpts = Route.unflatten4(lg.n)
-						local p0 = lpts[1]
-						-- the first time the route passes the leg's start (it can pass it again on the way back)
-						local d, cx, cy, cz, h, v = Route.locate_first(S.route, p0[1], p0[2], p0[3])
-						if d and h <= 2 and v <= 2 then
-							S.baked_legs[#S.baked_legs + 1] = { lg.target[1], lg.target[2], lg.target[3], pts = lpts,
-								d = d, cx = cx, cy = cy, cz = cz, walk = lg.walk or 0, path = Route.build({ lpts }, 1e9) }
-						end
-					end
-				end
-				S.source = "the game's navmesh (baked)"
-				if skipped > 0 then
-					S.source_note = string.format("%d alternate-road segments not taken this run", skipped)
-				end
-			end
+			S.live = live
+			use_baked(b, main_path, live)
 		end
 	end
 	if not S.route then
@@ -616,8 +670,13 @@ local function log_ready()
 		return
 	end
 	if S.baked then
-		mod:info("%s", string.format("trail on in %s, baked from the game's navmesh (%s%% of the route on floor)%s",
-			tostring(S.mission), tostring(S.baked.on_floor or "?"), S.roads_note and (", roads " .. S.roads_note) or ""))
+		local round = 0
+		for k = 1, S.walls_up and #S.walls_up or 0 do
+			round = round + (S.walls_up[k] and 1 or 0)
+		end
+		mod:info("%s", string.format("trail on in %s, baked from the game's navmesh (%s%% of the route on floor)%s%s",
+			tostring(S.mission), tostring(S.baked.on_floor or "?"), S.roads_note and (", roads " .. S.roads_note) or "",
+			S.walls_up and #S.walls_up > 0 and string.format(", round %d of %d walls", round, #S.walls_up) or ""))
 	elseif S.nav_state == "ready" then
 		mod:info("%s", string.format("trail on in %s, following the walkable floor (%.0f%% of the route)",
 			tostring(S.mission), (S.refined_share or 0) * 100))
@@ -815,6 +874,39 @@ local function wall_across(world, ax, ay, az, bx, by, bz)
 		end
 	end
 	return true
+end
+
+wall_up = function(e)
+	local w = e.wall
+	return S.world ~= nil and w ~= nil and wall_across(S.world, w[1], w[2], w[3], w[4], w[5], w[6])
+end
+
+-- A wall a baked way round goes round can come and go (events open some). Test them every few
+-- seconds; when one changes, lay the route out again from the baked map.
+local WALLS_RECHECK = 2
+local function recheck_walls()
+	local b = S.baked
+	if not (b and b.detours and S.walls_up) or S.t < (S.walls_next or 0) then
+		return
+	end
+	S.walls_next = S.t + WALLS_RECHECK
+	local changed
+	for k = 1, #b.detours do
+		if (wall_up(b.detours[k]) and true or false) ~= (S.walls_up[k] or false) then
+			changed = k
+			break
+		end
+	end
+	if changed and use_baked(b, S.main_path, S.live) then
+		local w = b.detours[changed].wall
+		mod:info("%s", string.format("wall at (%.1f, %.1f, %.1f) %s", w[1], w[2], w[3],
+			S.walls_up[changed] and "is up: the trail goes round it" or "is gone: the trail goes through"))
+		project_end_points()
+		S.player_d, S.target, S.target_kind = nil, nil, nil
+		S.arrows, S.info = {}, {}
+		S.target_leg, S.target_leg_key, S.target_leg_route, S.target_leg_soft = nil, nil, nil, nil
+		S.player_leg, S.player_leg_state = nil, nil
+	end
 end
 
 -- Room for a rune of radius r on the floor at (x, y, z): the floor is level all round (8 points)
@@ -1029,6 +1121,7 @@ local function compute(px, py, pz)
 		S.nav_next_poll = S.t + 1
 		poll_strikemap()
 	end
+	recheck_walls()
 	pick_target(px, py, pz)
 	update_legs(px, py, pz)
 	log_ready()
@@ -1575,6 +1668,7 @@ local function update(dt)
 		return
 	end
 	local world = Unit.world(unit)
+	S.world = world
 	if S.job then
 		run_job()
 	end
