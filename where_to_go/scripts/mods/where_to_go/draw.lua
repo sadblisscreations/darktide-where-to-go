@@ -78,17 +78,21 @@ end
 
 -- One stretch of the glowing band a -> b: parallel strands at the given sideways offsets, each
 -- with its own colour (bright core, darker edges), lying on the floor.
-function Draw.band(ax, ay, az, bx, by, bz, offsets, colours)
+-- sx, sy (optional): the sideways direction, for a band going straight up (a ladder).
+function Draw.band(ax, ay, az, bx, by, bz, offsets, colours, sx, sy)
 	local lo = S.line_object
 	if not lo then
 		return
 	end
-	local dx, dy = bx - ax, by - ay
-	local l = sqrt(dx * dx + dy * dy)
-	if l < 1e-4 then
-		return
+	local px, py = sx, sy
+	if not px then
+		local dx, dy = bx - ax, by - ay
+		local l = sqrt(dx * dx + dy * dy)
+		if l < 1e-4 then
+			return
+		end
+		px, py = -dy / l, dx / l
 	end
-	local px, py = -dy / l, dx / l
 	for i = 1, #offsets do
 		local o = offsets[i]
 		LineObject.add_line(lo, colours[i], Vector3(ax + px * o, ay + py * o, az), Vector3(bx + px * o, by + py * o, bz))

@@ -9,6 +9,14 @@ return {
 	follow_objectives_tooltip = {
 		en = "When on, the trail leads to the active objective's marker. When off, it always leads to the mission end.",
 	},
+	your_trail = { en = "Your own trail" },
+	mark_key = { en = "Add a point to your own trail" },
+	undo_key = { en = "Remove your last point" },
+	mine_colour = { en = "Your own trail colour" },
+	record_walk = { en = "Save each mission's recording" },
+	record_walk_tooltip = {
+		en = "Saves where you walk, the points you add and the trail that was shown into %%APPDATA%%\\Fatshark\\Darktide\\where_to_go, one file per mission (the newest 50 are kept), so wrong trails can be fixed.",
+	},
 	look = { en = "Look" },
 	style = { en = "Style" },
 	style_line = { en = "Glowing line" },

@@ -37,6 +37,42 @@ return {
 				tooltip       = "follow_objectives_tooltip",
 			},
 			{
+				setting_id  = "your_trail",
+				type        = "group",
+				sub_widgets = {
+					{
+						setting_id      = "mark_key",
+						type            = "keybind",
+						default_value   = { "f7" },
+						keybind_global  = false,
+						keybind_trigger = "pressed",
+						keybind_type    = "function_call",
+						function_name   = "mark_point",
+					},
+					{
+						setting_id      = "undo_key",
+						type            = "keybind",
+						default_value   = { "f8" },
+						keybind_global  = false,
+						keybind_trigger = "pressed",
+						keybind_type    = "function_call",
+						function_name   = "undo_point",
+					},
+					{
+						setting_id    = "mine_colour",
+						type          = "dropdown",
+						default_value = "cyan",
+						options       = table.clone(colour_options),
+					},
+					{
+						setting_id    = "record_walk",
+						type          = "checkbox",
+						default_value = true,
+						tooltip       = "record_walk_tooltip",
+					},
+				},
+			},
+			{
 				setting_id  = "look",
 				type        = "group",
 				sub_widgets = {

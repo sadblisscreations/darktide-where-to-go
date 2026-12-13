@@ -204,7 +204,7 @@ end
 function Nav.tri_at(nav, x, y, z, max_dz, near)
 	max_dz = max_dz or 2.5
 	near = near or NEAR
-	local t, g = nav.t, nav.grid
+	local t, g, blk = nav.t, nav.grid, nav.blocked
 	local gx, gy = floor(x / g), floor(y / g)
 	local best, best_cost
 	for ox = -1, 1 do
@@ -213,7 +213,7 @@ function Nav.tri_at(nav, x, y, z, max_dz, near)
 			for k = 1, #list do
 				local i = list[k]
 				local dz = abs(t[(i - 1) * 7 + 7] - z)
-				if dz <= max_dz then
+				if dz <= max_dz and not (blk and blk[i]) then
 					local d = tri_dist(t, i, x, y)
 					if d <= near then
 						local cost = d + 0.3 * dz
@@ -226,6 +226,58 @@ function Nav.tri_at(nav, x, y, z, max_dz, near)
 		end
 	end
 	return best
+end
+
+-- ------------------------------------------------------------------ shut doors
+
+-- Does the 2D segment a -> b touch triangle i?
+local function seg_hits_tri(t, i, ax, ay, bx, by)
+	if tri_dist(t, i, ax, ay) == 0 or tri_dist(t, i, bx, by) == 0 then
+		return true
+	end
+	local b = (i - 1) * 7
+	local function cross(px, py, qx, qy, rx, ry)
+		return (qx - px) * (ry - py) - (qy - py) * (rx - px)
+	end
+	for e = 0, 2 do
+		local f = (e + 1) % 3
+		local cx, cy = t[b + 1 + e * 2], t[b + 2 + e * 2]
+		local dx, dy = t[b + 1 + f * 2], t[b + 2 + f * 2]
+		local d1, d2 = cross(ax, ay, bx, by, cx, cy), cross(ax, ay, bx, by, dx, dy)
+		local d3, d4 = cross(cx, cy, dx, dy, ax, ay), cross(cx, cy, dx, dy, bx, by)
+		if ((d1 > 0 and d2 < 0) or (d1 < 0 and d2 > 0)) and ((d3 > 0 and d4 < 0) or (d3 < 0 and d4 > 0)) then
+			return true
+		end
+	end
+	return false
+end
+
+-- Close the floor along the line a -> b (a shut door, seen from above) for every path until
+-- Nav.clear_blocked: triangles the line crosses whose height is between z0 and z1 are left out.
+-- Returns how many triangles it closed.
+function Nav.block_segment(nav, ax, ay, bx, by, z0, z1)
+	local blk = nav.blocked or {}
+	nav.blocked = blk
+	local t, g = nav.t, nav.grid
+	local n = 0
+	for gx = floor(min(ax, bx) / g) - 1, floor(max(ax, bx) / g) + 1 do
+		for gy = floor(min(ay, by) / g) - 1, floor(max(ay, by) / g) + 1 do
+			local list = cell_list(nav, gx, gy)
+			for k = 1, #list do
+				local i = list[k]
+				local z = t[(i - 1) * 7 + 7]
+				if not blk[i] and z >= z0 and z <= z1 and seg_hits_tri(t, i, ax, ay, bx, by) then
+					blk[i] = true
+					n = n + 1
+				end
+			end
+		end
+	end
+	return n
+end
+
+function Nav.clear_blocked(nav)
+	nav.blocked = nil
 end
 
 -- ------------------------------------------------------------------ A*
@@ -268,7 +320,7 @@ end
 -- Costs are measured between the points where the path crosses into each triangle (the middle
 -- of the shared edge), which follows real walking distance far better than triangle centres.
 local function astar(nav, s, goal, ax, ay, gx, gy, max_expand)
-	local t, adj, seen = nav.t, nav.adj, nav.seen
+	local t, adj, seen, blk = nav.t, nav.adj, nav.seen, nav.blocked
 	nav.search = nav.search + 1
 	local sid = nav.search
 	local gcost, came = { [s] = 0 }, {}
@@ -311,7 +363,7 @@ local function astar(nav, s, goal, ax, ay, gx, gy, max_expand)
 			local dx, dy = mx - px, my - py
 			local dz = t[(j - 1) * 7 + 7] - zc
 			local ng = gc + sqrt(dx * dx + dy * dy + dz * dz)
-			if seen[j] ~= sid or ng < gcost[j] then
+			if not (blk and blk[j]) and (seen[j] ~= sid or ng < gcost[j]) then
 				seen[j] = sid
 				gcost[j] = ng
 				came[j] = cur

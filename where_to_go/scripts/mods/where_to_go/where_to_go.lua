@@ -3,8 +3,10 @@ local mod = get_mod("where_to_go")
 
 local Route = mod:io_dofile("where_to_go/scripts/mods/where_to_go/route")
 local Nav = mod:io_dofile("where_to_go/scripts/mods/where_to_go/nav")
+local Doors = mod:io_dofile("where_to_go/scripts/mods/where_to_go/doors")
 local Draw = mod:io_dofile("where_to_go/scripts/mods/where_to_go/draw")
 local Magic = mod:io_dofile("where_to_go/scripts/mods/where_to_go/magic")
+local Record = mod:io_dofile("where_to_go/scripts/mods/where_to_go/record")
 local MAPS = mod:io_dofile("where_to_go/scripts/mods/where_to_go/map_data")
 -- Missions whose whole journey was baked from the game's own navmesh (tools/bake_maps.py).
 -- Only files listed here are ever loaded: DMF reports a missing file as an error in chat.
@@ -80,9 +82,19 @@ local function read_settings()
 	cfg.start_visible = mod:get("start_visible") ~= false
 	cfg.direction_colours = mod:get("direction_colours") ~= false
 	cfg.base_colour, cfg.base_hint_colour = cfg.colour, cfg.hint_colour
+	cfg.mine_colour = COLOURS[mod:get("mine_colour") or "cyan"] or COLOURS.cyan
+	cfg.record = mod:get("record_walk") ~= false
+	Record.set_enabled(cfg.record)
 end
 
 read_settings()
+
+-- Recordings are written through the mod loader's io/os (the mod environment has no usable io).
+do
+	local mods = rawget(_G, "Mods")
+	local lua = mods and mods.lua
+	pcall(Record.setup, lua and lua.io, lua and lua.os)
+end
 
 -- ------------------------------------------------------------------ state
 
@@ -103,6 +115,8 @@ local function reset_mission()
 	S.floor_cache, S.floor_cache_n = {}, 0
 	S.clear_cache, S.clear_cache_n = {}, 0
 	S.spot_cache, S.spot_cache_n, S.headroom_cache = {}, 0, {}
+	S.surf_cache, S.surf_cache_n, S.surf_lines, S.surf_lines_n = {}, 0, {}, 0
+	S.ladder_units, S.ladder_cache, S.ladder_cache_n = {}, {}, 0
 	S.nav, S.nav_state, S.nav_note, S.job, S.refined_share = nil, nil, nil, nil, nil
 	S.nav_next_poll, S.nav_deadline = 0, 0
 	S.target_leg, S.target_leg_key, S.player_leg, S.player_leg_state = nil, nil, nil, nil
@@ -112,6 +126,10 @@ local function reset_mission()
 	S.test_until, S.test_points, S.test_line = nil, nil, nil
 	S.heading, S.motion = 0, nil
 	S.live, S.walls_up, S.walls_next = nil, nil, 0
+	S.rec_target = nil
+	S.shut_doors, S.doors_key, S.doors_nav, S.doors_next, S.door_shapes, S.doors_at = nil, nil, nil, 0, {}, nil
+	S.base_pts = nil
+	S.doors_round, S.doors_failed = 0, 0
 end
 
 reset_mission()
@@ -407,6 +425,12 @@ local function use_baked(b, main_path, live)
 	if #pts < 2 then
 		return false
 	end
+	-- doors that are shut and locked now: the way round them on the walkable floor
+	S.base_pts = pts
+	S.doors_round, S.doors_failed = 0, 0
+	if S.nav and S.shut_doors and #S.shut_doors > 0 then
+		pts, S.doors_round, S.doors_failed = Doors.reroute(Nav, S.nav, pts, S.shut_doors, S.doors_at)
+	end
 	S.baked, S.walls_up = b, up
 	S.route = Route.build({ pts })
 	-- Objective legs start where you really leave the route for them (nearest by walking).
@@ -674,18 +698,20 @@ local function log_ready()
 		for k = 1, S.walls_up and #S.walls_up or 0 do
 			round = round + (S.walls_up[k] and 1 or 0)
 		end
-		mod:info("%s", string.format("trail on in %s, baked from the game's navmesh (%s%% of the route on floor)%s%s",
+		S.ready_note = string.format("trail on in %s, baked from the game's navmesh (%s%% of the route on floor)%s%s",
 			tostring(S.mission), tostring(S.baked.on_floor or "?"), S.roads_note and (", roads " .. S.roads_note) or "",
-			S.walls_up and #S.walls_up > 0 and string.format(", round %d of %d walls", round, #S.walls_up) or ""))
+			S.walls_up and #S.walls_up > 0 and string.format(", round %d of %d walls", round, #S.walls_up) or "")
 	elseif S.nav_state == "ready" then
-		mod:info("%s", string.format("trail on in %s, following the walkable floor (%.0f%% of the route)",
-			tostring(S.mission), (S.refined_share or 0) * 100))
+		S.ready_note = string.format("trail on in %s, following the walkable floor (%.0f%% of the route)",
+			tostring(S.mission), (S.refined_share or 0) * 100)
 	elseif S.nav_state == "unavailable" or S.t > S.announce_deadline then
-		mod:info("%s", string.format("trail on in %s, basic route (%s)", tostring(S.mission),
-			tostring(S.nav_note or "no floor data")))
+		S.ready_note = string.format("trail on in %s, basic route (%s)", tostring(S.mission),
+			tostring(S.nav_note or "no floor data"))
 	else
 		return
 	end
+	mod:info("%s", S.ready_note)
+	Record.event(S.t, S.ready_note)
 	S.announced = true
 end
 
@@ -734,6 +760,91 @@ local function floor_z(world, x, y, z, tol)
 	end
 	S.floor_cache[key] = { best or false, S.t + (best and FLOOR_REFRESH or FLOOR_RECHECK) }
 	return best
+end
+
+-- The floor you walk on is often a smooth ramp over stairs and low steps, and the steps you see
+-- stand up through it (cm_archives' start: step edges 7 cm above the ramp on the staircase, treads
+-- up to 17 cm above it on the low steps), so a line laid on the ramp runs into them. What you see
+-- is what bullets hit: the line is laid on whichever is higher, the floor or a visible surface up
+-- to SURFACE_UP above it, sampled every SURFACE_STEP metres; each sample also lifts its
+-- neighbours by as much, so the line passes over a step edge between two samples; on stairs it
+-- rides at least STAIR_LIFT above the floor (narrow step edges between samples).
+local SURFACE_FILTER = "filter_player_character_shooting_raycast_statics"
+local SURFACE_UP = 0.3
+local SURFACE_STEP = 0.2
+local STAIR_SLOPE = 0.25   -- a piece of floor rising faster than this is stairs or a ramp
+local STAIR_LIFT = 0.1
+
+local function surface_z(pw, x, y, z)
+	local key = floor(x * 10) .. ":" .. floor(y * 10) .. ":" .. floor(z * 10)
+	local cached = S.surf_cache[key]
+	if cached == nil then
+		cached = false
+		local ok, hit, pos, dist = pcall(PhysicsWorld.raycast, pw, Vector3(x, y, z + SURFACE_UP), Vector3(0, 0, -1),
+			SURFACE_UP + 0.05, "closest", "types", "statics", "collision_filter", SURFACE_FILTER)
+		if ok and hit and pos and (dist == nil or dist > 0.01) then
+			cached = pos.z - z
+		end
+		if S.surf_cache_n > 20000 then
+			S.surf_cache, S.surf_cache_n = {}, 0
+		end
+		S.surf_cache[key] = cached
+		S.surf_cache_n = S.surf_cache_n + 1
+	end
+	if cached and cached > 0 then
+		return z + cached
+	end
+	return z
+end
+
+-- The piece of line a -> b (floor heights az, bz) as points on the visible surface: a flat list
+-- x, y, z, x, y, z, ... from a to b. Cached per piece.
+local function surface_line(world, ax, ay, az, bx, by, bz)
+	local key = floor(ax * 20) .. ":" .. floor(ay * 20) .. ":" .. floor(az * 20) .. ":" ..
+		floor(bx * 20) .. ":" .. floor(by * 20) .. ":" .. floor(bz * 20)
+	local line = S.surf_lines[key]
+	if line then
+		return line
+	end
+	local pw = cfg.snap and World.get_data(world, "physics_world")
+	local dx, dy = bx - ax, by - ay
+	local len = sqrt(dx * dx + dy * dy)
+	if not pw or len < 0.05 then
+		line = { ax, ay, az, bx, by, bz }
+	else
+		local n = max(1, math.ceil(len / SURFACE_STEP))
+		local lift = abs(bz - az) / len > STAIR_SLOPE and STAIR_LIFT or 0
+		local xs, ys, zf, over = {}, {}, {}, {}
+		for i = 0, n do
+			local u = i / n
+			xs[i], ys[i], zf[i] = ax + dx * u, ay + dy * u, az + (bz - az) * u
+			over[i] = max(lift, surface_z(pw, xs[i], ys[i], zf[i]) - zf[i])
+		end
+		-- each sample lifts its neighbours as far above the floor as it is; then points in a
+		-- straight line are merged
+		local up = {}
+		for i = 0, n do
+			up[i] = zf[i] + max(over[i], over[i > 0 and i - 1 or 0], over[i < n and i + 1 or n])
+		end
+		line = { xs[0], ys[0], up[0] }
+		local lx, ly, lz = xs[0], ys[0], up[0]
+		for i = 1, n - 1 do
+			local tx, ty = xs[i + 1] - lx, ys[i + 1] - ly
+			local tot = sqrt(tx * tx + ty * ty)
+			local u = tot > 1e-6 and sqrt((xs[i] - lx) ^ 2 + (ys[i] - ly) ^ 2) / tot or 0
+			if abs(up[i] - (lz + (up[i + 1] - lz) * u)) > 0.015 then
+				line[#line + 1], line[#line + 2], line[#line + 3] = xs[i], ys[i], up[i]
+				lx, ly, lz = xs[i], ys[i], up[i]
+			end
+		end
+		line[#line + 1], line[#line + 2], line[#line + 3] = xs[n], ys[n], up[n]
+	end
+	if S.surf_lines_n > 4000 then
+		S.surf_lines, S.surf_lines_n = {}, 0
+	end
+	S.surf_lines[key] = line
+	S.surf_lines_n = S.surf_lines_n + 1
+	return line
 end
 
 -- Is the straight piece of line a -> b free of walls and props? Tested against the game's own 3D
@@ -899,8 +1010,211 @@ local function recheck_walls()
 	end
 	if changed and use_baked(b, S.main_path, S.live) then
 		local w = b.detours[changed].wall
-		mod:info("%s", string.format("wall at (%.1f, %.1f, %.1f) %s", w[1], w[2], w[3],
-			S.walls_up[changed] and "is up: the trail goes round it" or "is gone: the trail goes through"))
+		local text = string.format("wall at (%.1f, %.1f, %.1f) %s", w[1], w[2], w[3],
+			S.walls_up[changed] and "is up: the trail goes round it" or "is gone: the trail goes through")
+		mod:info("%s", text)
+		Record.event(S.t, text)
+		project_end_points()
+		S.player_d, S.target, S.target_kind = nil, nil, nil
+		S.arrows, S.info = {}, {}
+		S.target_leg, S.target_leg_key, S.target_leg_route, S.target_leg_soft = nil, nil, nil, nil
+		S.player_leg, S.player_leg_state = nil, nil
+	end
+end
+
+-- ------------------------------------------------------------------ shut doors
+
+-- Doors events shut and lock (cm_archives' basement lockdowns shut part of a maze of shutters).
+-- While one is on the route, the trail goes round it on the walkable floor (doors.lua). A door
+-- counts when it is shut and you cannot open it: no active interaction of its own and no active
+-- control panel. Needs the walkable floor (Strikemap); without it the trail goes through as before.
+local DOORS_RECHECK = 1
+
+local function system_units(name)
+	local ok, map = pcall(function()
+		return Managers.state.extension:system(name):unit_to_extension_map()
+	end)
+	return ok and type(map) == "table" and map or nil
+end
+
+-- The doorway as doors.lua wants it (from the unit's bounding box, which turns with the unit).
+local function door_shape(unit)
+	local c = S.door_shapes[unit]
+	if c ~= nil then
+		return c
+	end
+	local ok, res = pcall(function()
+		local tm, half = Unit.box(unit)
+		local sc = Matrix4x4.scale(tm)
+		local hx, hy, hz = half.x * sc.x, half.y * sc.y, half.z * sc.z
+		local pos = Matrix4x4.translation(tm)
+		local axis = hx >= hy and Matrix4x4.x(tm) or Matrix4x4.y(tm)
+		local h = hx >= hy and hx or hy
+		local l = sqrt(axis.x * axis.x + axis.y * axis.y)
+		if l < 1e-6 or h < 0.3 then
+			return false
+		end
+		return { x = pos.x, y = pos.y, z0 = pos.z - hz, z1 = pos.z + hz, hx = axis.x / l * h, hy = axis.y / l * h }
+	end)
+	c = ok and res or false
+	S.door_shapes[unit] = c
+	return c
+end
+
+local function shut_doors()
+	local doors = system_units("door_system")
+	if not doors then
+		return {}
+	end
+	local by_panel = {}
+	for _, pe in pairs(system_units("door_control_panel_system") or {}) do
+		local du = type(pe) == "table" and rawget(pe, "_door_unit")
+		if du then
+			local ok, active = pcall(pe.is_active, pe)
+			if ok and active then
+				by_panel[du] = true
+			end
+		end
+	end
+	local out = {}
+	for unit, ext in pairs(doors) do
+		if type(ext) == "table" and rawget(ext, "_current_state") == "closed" and not by_panel[unit] then
+			local ie = rawget(ext, "_interactee_extension")
+			local ok, active = false, false
+			if ie then
+				ok, active = pcall(ie.active, ie)
+			end
+			if not (ok and active) then
+				local d = door_shape(unit)
+				if d then
+					out[#out + 1] = d
+				end
+			end
+		end
+	end
+	table.sort(out, function(a, b)
+		if a.x ~= b.x then
+			return a.x < b.x
+		end
+		return a.y < b.y
+	end)
+	return out
+end
+
+-- Doors in one list and not the other (shut or opened since the last check).
+local function changed_doors(old, new)
+	local function keyed(list)
+		local set = {}
+		for k = 1, #list do
+			local d = list[k]
+			set[string.format("%.1f,%.1f,%.1f", d.x, d.y, d.z0)] = d
+		end
+		return set
+	end
+	local a, b, out = keyed(old), keyed(new), {}
+	for k, d in pairs(a) do
+		if not b[k] then
+			out[#out + 1] = d
+		end
+	end
+	for k, d in pairs(b) do
+		if not a[k] then
+			out[#out + 1] = d
+		end
+	end
+	return out
+end
+
+-- Does one of these doors stand on the trail ahead of you, or on the baked route ahead (where a
+-- way round may have replaced it)? From DOORS_BEHIND metres back.
+local DOORS_BEHIND = 30
+local function doors_on_trail(doors, px, py, pz)
+	if #doors == 0 then
+		return false
+	end
+	local function hits(a, b)
+		for k = 1, #doors do
+			if Doors.crosses(doors[k], a, b) then
+				return true
+			end
+		end
+		return false
+	end
+	local r = S.route
+	if r then
+		local from = (S.player_d or 0) - DOORS_BEHIND
+		for i = 2, r.n do
+			if r.d[i] >= from and not r.brk[i]
+				and hits({ r.x[i - 1], r.y[i - 1], r.z[i - 1] }, { r.x[i], r.y[i], r.z[i] }) then
+				return true
+			end
+		end
+	end
+	local base = S.base_pts
+	if base and #base > 1 then
+		local best, i0, acc, from = nil, 1, { 0 }, 0
+		for i = 1, #base do
+			local p = base[i]
+			if i > 1 then
+				local q = base[i - 1]
+				acc[i] = acc[i - 1] + sqrt((p[1] - q[1]) ^ 2 + (p[2] - q[2]) ^ 2 + (p[3] - q[3]) ^ 2)
+			end
+			local c = sqrt((p[1] - px) ^ 2 + (p[2] - py) ^ 2) + 2 * abs(p[3] - pz)
+			if not best or c < best then
+				best, i0 = c, i
+			end
+		end
+		from = acc[i0] - DOORS_BEHIND
+		for i = 2, #base do
+			if acc[i] >= from and not base[i].gap and hits(base[i - 1], base[i]) then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+-- Every second: which doors are shut and locked. When that changes, close them off in the
+-- walkable floor and lay the route out again from the baked map (going round the shut doors
+-- ahead of where you are then).
+local function recheck_doors(px, py, pz)
+	if not (S.baked and S.nav) or S.t < (S.doors_next or 0) then
+		return
+	end
+	S.doors_next = S.t + DOORS_RECHECK
+	local list = shut_doors()
+	local parts = {}
+	for k = 1, #list do
+		parts[k] = string.format("%.1f,%.1f,%.1f", list[k].x, list[k].y, list[k].z0)
+	end
+	local key = table.concat(parts, " ")
+	S.doors_at = { px, py, pz }
+	if key == S.doors_key and S.nav == S.doors_nav then
+		return
+	end
+	local first = S.doors_key == nil and #list == 0
+	local same_nav = S.nav == S.doors_nav and S.doors_key ~= nil
+	local old = S.shut_doors or {}
+	S.doors_key, S.doors_nav = key, S.nav
+	S.shut_doors = list
+	Doors.block(Nav, S.nav, list)
+	if first then
+		return -- nothing shut, nothing was: the route stands
+	end
+	-- Some maps open and shut doors at random all mission long. Only a door that opened or shut
+	-- on the trail ahead (or on the baked route a way round replaced) lays the route out again.
+	if same_nav and not doors_on_trail(changed_doors(old, list), px, py, pz) then
+		S.player_leg, S.player_leg_state = nil, nil
+		Record.event(S.t, string.format("%d doors shut and locked; none changed on the trail ahead", #list))
+		return
+	end
+	if use_baked(S.baked, S.main_path, S.live) then
+		local text = string.format("%d doors shut and locked%s; the trail goes round %d run%s of them ahead%s",
+			#list, #list > 0 and (" (" .. table.concat(parts, " ", 1, min(#parts, 12)) .. (#parts > 12 and " ..." or "") .. ")") or "",
+			S.doors_round or 0, (S.doors_round or 0) == 1 and "" or "s",
+			(S.doors_failed or 0) > 0 and string.format(", no way round %d", S.doors_failed) or "")
+		mod:info("%s", text)
+		Record.event(S.t, text)
 		project_end_points()
 		S.player_d, S.target, S.target_kind = nil, nil, nil
 		S.arrows, S.info = {}, {}
@@ -1122,6 +1436,7 @@ local function compute(px, py, pz)
 		poll_strikemap()
 	end
 	recheck_walls()
+	recheck_doors(px, py, pz)
 	pick_target(px, py, pz)
 	update_legs(px, py, pz)
 	log_ready()
@@ -1187,8 +1502,191 @@ local function band_colours(palette, prof, base, hint, fade, pulse)
 	return cols
 end
 
+-- Jumps and drops: where the route leaves the floor (a drop to the floor below, a jump across a
+-- gap, a climb onto a ledge) the line goes over it as an arc from where you leave the floor to
+-- where you land, so you can see you have to jump. Ladders get a line up them (find_ladder);
+-- lift shafts get nothing. Not a jump: higher than JUMP_UP,
+-- deeper than JUMP_DOWN, or straight up or down a shaft (a route gap less than JUMP_SHAFT across).
+local JUMP_UP = 1.8         -- highest ledge you climb
+local JUMP_DOWN = 12        -- deepest drop drawn
+local JUMP_REACH = 10       -- furthest jump or drop, horizontally
+local JUMP_SHAFT = 0.8
+local JUMP_HOP = 0.5        -- the arc rises this much over a straight line (so it clears the edge)
+local JUMP_SAMPLES = 30     -- you land at most this many line samples after a route gap begins
+local JUMP_NO_FLOOR = 10    -- ... or after the floor ran out somewhere else
+
+-- The arc a -> b as a flat list x, y, z, ..., or nil when it is not a jump you make.
+local function jump_arc(ax, ay, az, bx, by, bz, gap)
+	local dx, dy, dz = bx - ax, by - ay, bz - az
+	local hl = sqrt(dx * dx + dy * dy)
+	if dz > JUMP_UP or dz < -JUMP_DOWN or hl > JUMP_REACH or hl < (gap and JUMP_SHAFT or 0.3) then
+		return nil
+	end
+	local n = max(6, math.ceil((hl + abs(dz)) / 0.3))
+	local out = {}
+	for i = 0, n do
+		local u = i / n
+		local z
+		if dz < 0 then
+			z = az + dz * u * u + 4 * JUMP_HOP * u * (1 - u) -- off the edge, then falling
+		else
+			z = az + dz * u + 4 * (JUMP_HOP + 0.5 * dz) * u * (1 - u) -- up and over
+		end
+		out[#out + 1], out[#out + 2], out[#out + 3] = ax + dx * u, ay + dy * u, z
+	end
+	return out
+end
+
+-- Ladders: where the route climbs or drops further than a jump there may be one of the level's
+-- ladders (a unit with nodes node_bottom and node_top on the line you climb, node_leave where you
+-- step off at the top). The game finds them with this collision filter; so do we. The line goes
+-- to the foot, straight up the ladder, and off at the top (or the other way down).
+local LADDER_FILTER = "filter_ladder_climb_collision"
+local LADDER_NEAR = 3       -- where the route leaves and lands lies this close to the ladder's ends
+local LADDER_FRONT = 0.25   -- the line runs this far from the climbing line towards the rungs
+local LADDER_MIN = 1.2      -- climbs and drops of at least this much look for a ladder
+local LADDER_SAMPLES = 60   -- you land at most this many line samples after leaving the floor
+
+local function ladder_info(unit)
+	local info = S.ladder_units[unit]
+	if info ~= nil then
+		return info
+	end
+	info = false
+	local ok = pcall(function()
+		if not (Unit.has_node(unit, "node_bottom") and Unit.has_node(unit, "node_top")) then
+			return
+		end
+		local b = Unit.world_position(unit, Unit.node(unit, "node_bottom"))
+		local bx, by, bz = b.x, b.y, b.z
+		local t = Unit.world_position(unit, Unit.node(unit, "node_top"))
+		local tx, ty, tz = t.x, t.y, t.z
+		local lx, ly, lz = tx, ty, tz
+		if Unit.has_node(unit, "node_leave") then
+			local l = Unit.world_position(unit, Unit.node(unit, "node_leave"))
+			lx, ly, lz = l.x, l.y, l.z
+		end
+		local f = Quaternion.forward(Unit.world_rotation(unit, 1))
+		local fx, fy = f.x, f.y
+		local fl = sqrt(fx * fx + fy * fy)
+		if fl < 1e-3 then
+			fx, fy, fl = lx - tx, ly - ty, sqrt((lx - tx) ^ 2 + (ly - ty) ^ 2)
+		end
+		if fl < 1e-3 or tz - bz < 1 then
+			return
+		end
+		info = { bx, by, bz, tx, ty, tz, lx, ly, lz, fx / fl, fy / fl }
+	end)
+	if not ok then
+		info = false
+	end
+	S.ladder_units[unit] = info
+	return info
+end
+
+local function hdist(ax, ay, bx, by)
+	return sqrt((ax - bx) ^ 2 + (ay - by) ^ 2)
+end
+
+-- The ladder between a (where the route leaves the floor) and b (where it lands, or with landed =
+-- false the last point over the gap when the trail ends first), or false.
+local function find_ladder(world, ax, ay, az, bx, by, bz, landed)
+	local key = string.format("%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%s", ax * 2, ay * 2, az * 2, bx * 2, by * 2, bz * 2, landed and 1 or 0)
+	local hit = S.ladder_cache[key]
+	if hit ~= nil then
+		return hit
+	end
+	local pw = World.get_data(world, "physics_world")
+	local up = bz > az
+	local lx, ly, lz, hx, hy, hz = ax, ay, az, bx, by, bz
+	if not up then
+		lx, ly, lz, hx, hy, hz = bx, by, bz, ax, ay, az
+	end
+	local found = false
+	if pw then
+		for q = 0, 2 do
+			local u = q / 2
+			local ok, actors = pcall(PhysicsWorld.immediate_overlap, pw, "shape", "sphere",
+				"position", Vector3(lx + (hx - lx) * u, ly + (hy - ly) * u, lz + (hz - lz) * u + 1), "size", 2,
+				"collision_filter", LADDER_FILTER)
+			if ok and type(actors) == "table" then
+				for i = 1, #actors do
+					local ok2, unit = pcall(Actor.unit, actors[i])
+					local L = ok2 and unit and ladder_info(unit)
+					if L then
+						-- the low end at the foot (or on the ladder: you are climbing it) ...
+						local low_ok = (hdist(lx, ly, L[1], L[2]) <= LADDER_NEAR and abs(lz - L[3]) <= 1.5)
+							or (hdist(lx, ly, L[1], L[2]) <= 1 and lz > L[3] and lz < L[6])
+						-- ... and the high end at the top (or, with the trail ending first, beside the ladder)
+						local high_ok
+						if landed or not up then
+							high_ok = (hdist(hx, hy, L[4], L[5]) <= LADDER_NEAR or hdist(hx, hy, L[7], L[8]) <= LADDER_NEAR)
+								and abs(hz - L[6]) <= 1.5
+						end
+						if not landed then
+							local near = hdist(bx, by, L[1], L[2]) <= LADDER_NEAR and bz >= L[3] - 1 and bz <= L[6] + 1
+							if up then
+								high_ok = near
+							else
+								low_ok = near
+							end
+						end
+						if low_ok and high_ok then
+							found = L
+							break
+						end
+					end
+				end
+			end
+			if found then
+				break
+			end
+		end
+	end
+	if S.ladder_cache_n > 2000 then
+		S.ladder_cache, S.ladder_cache_n = {}, 0
+	end
+	S.ladder_cache[key] = found
+	S.ladder_cache_n = S.ladder_cache_n + 1
+	return found
+end
+
+-- The line from a, to the ladder L, up or down it, and on to b (left out when not landed).
+-- Returns the metres drawn.
+local function draw_ladder(L, ax, ay, az, bx, by, bz, landed, offsets, cols)
+	local ox, oy = L[10] * LADDER_FRONT, L[11] * LADDER_FRONT
+	local foot = { L[1] + ox, L[2] + oy, L[3] + LINE_LIFT }
+	local top = { L[4] + ox, L[5] + oy, L[6] + LINE_LIFT }
+	local off = { L[7], L[8], L[9] + LINE_LIFT }
+	local a, b = { ax, ay, az + LINE_LIFT }, landed and { bx, by, bz + LINE_LIFT } or nil
+	local pts
+	if bz > az then
+		pts = { a, foot, top, off, b }
+	else
+		pts = { a, off, top, foot, b }
+	end
+	-- on the ladder now: only the way off it is drawn (a line up the ladder would run through you)
+	local e = S.eye
+	local climbing = e and hdist(e[1], e[2], L[1], L[2]) <= 0.6 and e[3] - 1.6 > L[3] + 0.6 and e[3] - 1.6 < L[6] - 0.2
+	local drawn = 0
+	for k = 2, #pts do
+		local p, q = pts[k - 1], pts[k]
+		local vertical = (p == foot and q == top) or (p == top and q == foot)
+		local skip = climbing and (vertical or p == a)
+		if vertical and not skip then
+			Draw.band(p[1], p[2], p[3], q[1], q[2], q[3], offsets, cols, -L[11], L[10])
+			drawn = drawn + abs(q[3] - p[3])
+		elseif not vertical and not skip and hdist(p[1], p[2], q[1], q[2]) <= LADDER_NEAR + 1 then
+			Draw.band(p[1], p[2], p[3], q[1], q[2], q[3], offsets, cols)
+			drawn = drawn + hdist(p[1], p[2], q[1], q[2])
+		end
+	end
+	return drawn
+end
+
 -- Join consecutive floor samples into a glowing band. Samples come from the player outwards;
--- neighbours further apart than one step (a different leg) or across a drop are not joined.
+-- neighbours further apart than one step (a different leg) are not joined; a drop, jump or climb
+-- between them is drawn as an arc (jump_arc).
 local function draw_simple_line(world, samples)
 	if not Draw.begin(world) then
 		return
@@ -1202,9 +1700,55 @@ local function draw_simple_line(world, samples)
 	local prev_x, prev_y, prev_z
 	local along = 0
 	local straight_blocked = false
+	local function colours_at(hint)
+		local fade = 1
+		if along > 0.6 * L then
+			fade = max(0.25, 1 - 0.75 * (along - 0.6 * L) / (0.4 * L))
+		end
+		local pulse = 0
+		if pulse_at then
+			pulse = max(0, 1 - abs(along - pulse_at) / PULSE_LEN)
+		end
+		return band_colours(palette, prof, hint and cfg.hint_colour or cfg.colour, hint, fade, pulse)
+	end
+	-- a jump or drop: the arc from the floor where you leave to the floor where you land
+	local function jump(ax, ay, az, bx, by, bz, gap, landed)
+		if abs(bz - az) >= LADDER_MIN then
+			local L = find_ladder(world, ax, ay, az, bx, by, bz, landed ~= false)
+			if L then
+				along = along + draw_ladder(L, ax, ay, az, bx, by, bz, landed ~= false, prof.offsets, colours_at(false))
+				return true
+			end
+		end
+		if landed == false then
+			return false
+		end
+		local pts = jump_arc(ax, ay, az, bx, by, bz, gap)
+		if not pts then
+			return false
+		end
+		along = along + sqrt((bx - ax) ^ 2 + (by - ay) ^ 2)
+		local cols = colours_at(false)
+		for k = 4, #pts, 3 do
+			Draw.band(pts[k - 3], pts[k - 2], pts[k - 1] + LINE_LIFT, pts[k], pts[k + 1], pts[k + 2] + LINE_LIFT, prof.offsets, cols)
+		end
+		return true
+	end
+	-- where the floor ran out (a drop, jump or lift on the route, or no floor under it), and how many
+	-- samples since
+	local left, left_n, left_gap, last_over
+	-- standing right at the edge, the first sample is already over the drop: leave from your feet
+	local feet = S.eye and { S.eye[1], S.eye[2], S.eye[3] - 1.6, S.eye[3] - 1.6 }
+	-- away from a route gap the route itself has to go up or down as much, so a floor point that
+	-- snapped to another floor is not taken for a ledge
+	local prev_rz
+	local function route_steps(rz0, rz1, dz)
+		return (rz1 - rz0) * dz > 0 and abs(rz1 - rz0) >= 0.5
+	end
 	for i = 1, #samples do
 		local a = samples[i]
 		local z = nil
+		local walled = false
 		if not a[10] then
 			straight_blocked = false
 		end
@@ -1224,25 +1768,54 @@ local function draw_simple_line(world, samples)
 					break
 				end
 				z = nil
+				walled = true
 			elseif seg <= LINE_STEP * 1.7 and abs(z - prev_z) <= 0.6 then
 				along = along + seg
-				local fade = 1
-				if along > 0.6 * L then
-					fade = max(0.25, 1 - 0.75 * (along - 0.6 * L) / (0.4 * L))
+				local cols = colours_at(a[7])
+				local ln = surface_line(world, prev_x, prev_y, prev_z, a[1], a[2], z)
+				for k = 4, #ln, 3 do
+					Draw.band(ln[k - 3], ln[k - 2], ln[k - 1] + LINE_LIFT, ln[k], ln[k + 1], ln[k + 2] + LINE_LIFT, prof.offsets, cols)
 				end
-				local pulse = 0
-				if pulse_at then
-					pulse = max(0, 1 - abs(along - pulse_at) / PULSE_LEN)
+			elseif seg <= LINE_STEP * 1.7 and not a[7] and route_steps(prev_rz, a[3], z - prev_z) then
+				-- a ledge between two neighbouring floor points
+				jump(prev_x, prev_y, prev_z, a[1], a[2], z, false)
+			end
+		elseif z and left then
+			-- landed after a drop or jump (or a short stretch with no floor)
+			if left_gap and left_n <= JUMP_SAMPLES
+				or left_n <= JUMP_NO_FLOOR and abs(z - left[3]) >= 0.6 and route_steps(left[4], a[3], z - left[3]) then
+				jump(left[1], left[2], left[3], a[1], a[2], z, left_gap)
+			elseif left_n <= LADDER_SAMPLES and abs(z - left[3]) >= LADDER_MIN then
+				-- a long ladder
+				local L = find_ladder(world, left[1], left[2], left[3], a[1], a[2], z, true)
+				if L then
+					along = along + draw_ladder(L, left[1], left[2], left[3], a[1], a[2], z, true, prof.offsets, colours_at(false))
 				end
-				local cols = band_colours(palette, prof, a[7] and cfg.hint_colour or cfg.colour, a[7], fade, pulse)
-				Draw.band(prev_x, prev_y, prev_z + LINE_LIFT, a[1], a[2], z + LINE_LIFT, prof.offsets, cols)
+			end
+		end
+		-- (route gap samples come flagged as hints too: a hint here is a straight guess off the route)
+		local guess = a[7] and not a[9]
+		if z then
+			left = nil
+		elseif (prev_x or (i == 1 and feet)) and not walled and not guess then
+			left, left_n, left_gap = prev_x and { prev_x, prev_y, prev_z, prev_rz } or feet, 1, a[9] and true or false
+		elseif left then
+			left_n = left_n + 1
+			left_gap = left_gap or (a[9] and true or false)
+			if walled or guess then
+				left = nil
 			end
 		end
 		if z then
-			prev_x, prev_y, prev_z = a[1], a[2], z
+			prev_x, prev_y, prev_z, prev_rz = a[1], a[2], z, a[3]
 		else
 			prev_x = nil
 		end
+		last_over = a[9] and a or nil
+	end
+	-- the trail ends on a ladder: draw the ladder anyway
+	if left and left_gap and last_over and left_n <= LADDER_SAMPLES and abs(last_over[3] - left[3]) >= LADDER_MIN then
+		jump(left[1], left[2], left[3], last_over[1], last_over[2], last_over[3], true, false)
 	end
 	Draw.finish()
 end
@@ -1661,6 +2234,125 @@ local function draw_test(world, unit)
 	Draw.finish()
 end
 
+-- ------------------------------------------------------------------ your own trail and the recording
+
+-- Your own trail has its own line object, so it shows whether the main trail is on or off.
+local MINE = { world = nil, lo = nil, shown = false }
+local MINE_LIFT = 0.08     -- height above where you stood
+local MINE_SIDE = 0.05     -- the two side strands, metres from the middle one
+local MINE_NEAR = 90       -- only the part within this distance of you is drawn
+local MINE_MAX = 700       -- pieces per frame
+local MINE_POST = 1.1      -- height of the post at each of your points
+
+local function mine_clear()
+	if MINE.lo and MINE.world then
+		pcall(LineObject.reset, MINE.lo)
+		pcall(LineObject.dispatch, MINE.world, MINE.lo)
+	end
+	MINE.shown = false
+end
+
+local function mine_strip(lo, pts, px, py, budget, mid, edge)
+	local near2 = MINE_NEAR * MINE_NEAR
+	for i = 2, #pts do
+		if budget <= 0 then
+			return 0
+		end
+		local a, b = pts[i - 1], pts[i]
+		local ax, ay, bx, by = a[1] - px, a[2] - py, b[1] - px, b[2] - py
+		if ax * ax + ay * ay <= near2 or bx * bx + by * by <= near2 then
+			local dx, dy = b[1] - a[1], b[2] - a[2]
+			local l = sqrt(dx * dx + dy * dy)
+			local az, bz = a[3] + MINE_LIFT, b[3] + MINE_LIFT
+			LineObject.add_line(lo, mid, Vector3(a[1], a[2], az), Vector3(b[1], b[2], bz))
+			if l > 1e-3 then
+				local sx, sy = -dy / l * MINE_SIDE, dx / l * MINE_SIDE
+				LineObject.add_line(lo, edge, Vector3(a[1] + sx, a[2] + sy, az), Vector3(b[1] + sx, b[2] + sy, bz))
+				LineObject.add_line(lo, edge, Vector3(a[1] - sx, a[2] - sy, az), Vector3(b[1] - sx, b[2] - sy, bz))
+			end
+			budget = budget - 1
+		end
+	end
+	return budget
+end
+
+local function shade(c, k)
+	return Color(255, floor(c[1] * k), floor(c[2] * k), floor(c[3] * k))
+end
+
+local function draw_mine(world, px, py)
+	local mine, pending, marks = Record.lists()
+	if #marks == 0 then
+		if MINE.shown then
+			mine_clear()
+		end
+		return
+	end
+	if MINE.world ~= world then
+		MINE.world, MINE.lo = world, nil
+	end
+	if not MINE.lo then
+		local ok, lo = pcall(World.create_line_object, world, false)
+		if not ok or not lo then
+			return
+		end
+		MINE.lo = lo
+	end
+	local lo = MINE.lo
+	LineObject.reset(lo)
+	local c = cfg.mine_colour
+	local bright = Color(255, c[1], c[2], c[3])
+	local budget = mine_strip(lo, mine, px, py, MINE_MAX, bright, shade(c, 0.6))
+	-- the way you have walked since your last point: fainter, it becomes part of the line at your next point
+	local dim = shade(c, 0.35)
+	mine_strip(lo, pending, px, py, budget, dim, dim)
+	local near2 = MINE_NEAR * MINE_NEAR
+	for i = 1, #marks do
+		local m = marks[i]
+		local dx, dy = m[1] - px, m[2] - py
+		if dx * dx + dy * dy <= near2 then
+			local top = m[3] + MINE_POST
+			LineObject.add_line(lo, bright, Vector3(m[1], m[2], m[3] + 0.03), Vector3(m[1], m[2], top))
+			LineObject.add_line(lo, bright, Vector3(m[1] - 0.15, m[2], top), Vector3(m[1] + 0.15, m[2], top))
+			LineObject.add_line(lo, bright, Vector3(m[1], m[2] - 0.15, top), Vector3(m[1], m[2] + 0.15, top))
+		end
+	end
+	LineObject.dispatch(world, lo)
+	MINE.shown = true
+end
+
+-- Missions only: the hub has nothing to fix.
+local function recording_wanted(name)
+	return type(name) == "string" and not name:find("^hub")
+end
+
+local function record_frame(px, py, pz)
+	if not recording_wanted(S.mission) then
+		if Record.active() then
+			Record.finish(S.t)
+		end
+		return
+	end
+	if Record.mission() ~= S.mission then
+		Record.begin(S.mission, S.t, {
+			"source " .. tostring(S.source),
+			"note " .. tostring(S.source_note),
+			"trail " .. (S.visible and "shown" or "hidden"),
+		})
+	end
+	Record.step(S.t, px, py, pz, S.player_d)
+	if S.route then
+		Record.route(S.t, S.route, S.source)
+	end
+	local t = S.target
+	local key = t and string.format("%s %.1f %.1f %.1f", tostring(S.target_kind), t[1], t[2], t[3]) or "none"
+	if key ~= S.rec_target then
+		S.rec_target = key
+		Record.event(S.t, "target " .. key)
+	end
+	Record.flush(S.t)
+end
+
 local function update(dt)
 	S.t = S.t + (dt or 0)
 	local unit = local_player_unit()
@@ -1686,6 +2378,10 @@ local function update(dt)
 		local p = Unit.world_position(unit, 1)
 		compute(p.x, p.y, p.z)
 	end
+	local p = Unit.world_position(unit, 1)
+	local px, py, pz = p.x, p.y, p.z
+	record_frame(px, py, pz)
+	draw_mine(world, px, py)
 	if not S.visible then
 		return
 	end
@@ -1694,6 +2390,9 @@ local function update(dt)
 		return
 	end
 	draw_frame(world, unit)
+	if S.arrows and #S.arrows > 0 then
+		Record.trail(S.t, S.arrows)
+	end
 end
 
 mod.update = function(dt)
@@ -1732,23 +2431,44 @@ mod.on_setting_changed = function()
 	safe_clear()
 end
 
+local function mine_forget()
+	MINE.world, MINE.lo, MINE.shown = nil, nil, false
+end
+
+local function mine_destroy()
+	if in_gameplay() and MINE.lo and MINE.world then
+		pcall(LineObject.reset, MINE.lo)
+		pcall(LineObject.dispatch, MINE.world, MINE.lo)
+		pcall(World.destroy_line_object, MINE.world, MINE.lo)
+	end
+	mine_forget()
+end
+
 mod.on_game_state_changed = function(status, state_name)
 	if state_name == "GameplayStateRun" then
 		S.in_gameplay = (status == "enter")
+		pcall(Record.finish, S.t)
 		Draw.forget()
+		mine_forget()
 		reset_mission()
 	elseif state_name == "StateGameplay" or state_name == "StateLoading" or state_name == "StateMainMenu" then
 		S.in_gameplay = false
+		pcall(Record.finish, S.t)
 		Draw.forget()
+		mine_forget()
 		reset_mission()
 	end
 end
 
 mod.on_disabled = function()
+	pcall(Record.finish, S.t)
+	mine_destroy()
 	safe_destroy()
 end
 
 mod.on_unload = function()
+	pcall(Record.finish, S.t)
+	mine_destroy()
 	safe_destroy()
 end
 
@@ -1757,6 +2477,37 @@ mod.toggle_trail = function()
 	if not S.visible then
 		safe_clear()
 	end
+	pcall(Record.event, S.t, S.visible and "trail shown" or "trail hidden")
+end
+
+-- Hotkeys for your own trail. Silent: the line itself shows what happened.
+local function hotkey(what, fn)
+	local ok, err = pcall(function()
+		if not Record.active() then
+			return
+		end
+		local unit = local_player_unit()
+		if not unit then
+			return
+		end
+		local p = Unit.world_position(unit, 1)
+		fn(p.x, p.y, p.z)
+	end)
+	if not ok then
+		mod:error("%s failed: %s", what, tostring(err))
+	end
+end
+
+mod.mark_point = function()
+	hotkey("adding a point to your trail", function(x, y, z)
+		Record.mark(S.t, x, y, z)
+	end)
+end
+
+mod.undo_point = function()
+	hotkey("removing your last point", function()
+		Record.undo(S.t)
+	end)
 end
 
 -- ------------------------------------------------------------------ commands
@@ -1825,4 +2576,4 @@ mod:command("wtg_toggle", mod:localize("cmd_toggle"), function()
 end)
 
 -- For the offline test harness (tools/test_where_to_go.py); unused in game.
-mod.__test = { state = S, magic = Magic, cfg = cfg, baked_journey = baked_journey }
+mod.__test = { state = S, magic = Magic, cfg = cfg, baked_journey = baked_journey, record = Record, surface_line = surface_line, jump_arc = jump_arc }
